@@ -505,13 +505,12 @@ void Module5_HangDump::stallTick() noexcept {
     s_watch.stallMs = m_stallMs;
     s_watch.loadStallMs = m_loadStallMs;
     s_watch.armTick = m_armTick;
-    const std::uint32_t logMax = m_logMax;
-    if (s_watch.tick(env, logMax) && m_autoDump && dumps < m_dumpMax && g_dumpLog != INVALID_HANDLE_VALUE) {
+    if (s_watch.tick(env, m_logMax) && m_autoDump && dumps < m_dumpMax && g_dumpLog != INVALID_HANDLE_VALUE) {
         ++dumps;
         doDump(true);   // suspends every thread one at a time: opt-in and capped; no spdlog note
     }
-    if (m_sample && env.hooked() && env.lastFrameTick()) {
-        sampleTick(s_watch.inStall, s_watch.stalls, s_watch.stalls <= logMax);
+    if (m_sample && !s_watch.skipped) {
+        sampleTick(s_watch.inStall, s_watch.stalls, s_watch.stalls <= m_logMax);   // read again: a dump may lie between
     }
     g_hbLoading = s_watch.loadingNow;   // published on every watchdog poll
     g_hbInStall = s_watch.inStall;

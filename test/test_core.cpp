@@ -379,7 +379,7 @@ static std::string report(const char* a_when, const char* a_where, const char* a
            "\r\nWhere:       " + a_where + ", on a background thread\r\n" + a_more +
            "--- What happened before the crash (oldest first) ---\r\n  -1.000 s  21:47:47.000  Menu opened: A+B Menu\r\n"
            "--- Code that was running (crash first, then its callers) ---\r\n" + a_code +
-           "--- Whose code that is ---\r\n  My Mod+.dll: from the mod \"My: Mod\", version 1.2.0 [build 65A1B2C3-123000]\r\n"
+           "--- Whose code that is ---\r\n  My Mod+.dll: from the mod \"My: Mod\", version 1.2.0 [build 65A1B2C3-00123000]\r\n"
            "=== end of Miin crash report ===\r\n";
 }
 
@@ -393,7 +393,7 @@ static void test_history() {
     CrashHistory h;
     const auto feed = [&](const std::string& t) { const auto r = parseReports(t); for (const auto& x : r) h.add(x); return r; };
     auto r = feed(report("2026-01-05 21:47:48", "My Mod+.dll+4C1A", "  My Mod+.dll+4C1A\r\n  ntdll.dll+526A1\r\n"));
-    CHECK(r.size() == 1 && r[0].spot == "My Mod+.dll+4C1A" && r[0].build == "65A1B2C3-123000" && r[0].when == "2026-01-05 21:47:48" &&
+    CHECK(r.size() == 1 && r[0].spot == "My Mod+.dll+4C1A" && r[0].build == "65A1B2C3-00123000" && r[0].when == "2026-01-05 21:47:48" &&
           r[0].code.size() == 2 && !r[0].closing, "one report read back whole");
     r = feed(report("2026-01-07 10:00:00", "ntdll.dll+1000", "  ntdll.dll+1000\r\n  My Mod+.dll+4C1A\r\n", "Closing:     yes, x\r\n"));
     CHECK(r[0].spot == "My Mod+.dll+4C1A" && r[0].closing, "a crash inside Windows is known by its first caller outside");
@@ -414,15 +414,34 @@ static void test_history() {
         return std::string(any ? buf : "");
     };
     CHECK(h.reports == 3 && h.count == 1, "three reports, one known place");
-    CHECK(seen("My Mod+.dll+4C1A", "65A1B2C3-123000") == "Seen before: yes, 2 kept reports end in the same place, from 2026-01-05 21:47:48 to "
+    CHECK(seen("My Mod+.dll+4C1A", "65A1B2C3-00123000") == "Seen before: yes, 2 kept reports end in the same place, from 2026-01-05 21:47:48 to "
           "2026-01-07 10:00:00; 1 while the game was closing", "the sentence");
-    CHECK(seen("My Mod+.dll+4C1A", "77777777-123000").find("no, not in the 3 kept reports") != std::string::npos, "another build is another place");
-    CHECK(seen("My Mod+.dll+4C1B", "", true).ends_with("(compared by My Mod+.dll+4C1B, the first code outside Windows)"), "says what it compared");
+    CHECK(seen("My Mod+.dll+4C1A", "77777777-00123000").find("no, not in the 3 kept reports") != std::string::npos, "another build is another place");
+    CHECK(seen("My Mod+.dll+4C1B", "", true).ends_with("(compared by My Mod+.dll+4C1B, the first code outside Windows and the C++ runtime)"), "says what it compared");
+    {   // a kept report from before the file's build was noted, one of another build, one in other letters
+        CrashHistory m;
+        const auto line = [&](const char* spot, const char* build) { Appender b(buf, sizeof(buf)); writeSeen(b, m, spot, build, false); b.finish(); return std::string(buf); };
+        m.add({ "Plugin.dll+41", "", "2026-01-01 00:00:00", false });
+        CHECK(line("Plugin.dll+41", "B") == "Seen before: probably, 1 kept report ends in the same place, 2026-01-01 00:00:00; 1 without the file's build noted", "an unknown build is only probably the same");
+        m.add({ "Plugin.dll+41", "A", "2026-01-02 00:00:00", false });
+        CHECK(line("Plugin.dll+41", "B").find("1 kept report") != std::string::npos, "build A is not counted for build B");
+        m.add({ "PLUGIN.DLL+41", "B", "2026-01-03 00:00:00", false, true });
+        CHECK(line("plugin.dll+41", "B") == "Seen before: yes, 2 kept reports end in the same place, from 2026-01-01 00:00:00 to 2026-01-03 00:00:00; 1 only predicted; 1 without the file's build noted", "letters do not matter; predictions are named");
+        m.partial = true;
+        CHECK(line("Other.dll+1", "B").ends_with("(not all of them could be read whole)"), "an unsure no says so");
+    }
+    {
+        auto t = report("2026-01-07 10:00:00", "dxgi.dll+77", "  dxgi.dll+77\r\n  (Fix) Plugin.dll+9\r\n");
+        CHECK(parseReports(t)[0].spot == "(Fix) Plugin.dll+9" && parseReports(t)[0].code.size() == 2, "a file name with a bracket in front is no note");
+        t.insert(t.find("=== end"), "  Compared by: dxgi.dll+77\r\n");
+        CHECK(parseReports(t)[0].spot == "dxgi.dll+77", "a new report's own word on its place counts");
+        CHECK(parseReports(report("2026-01-08 10:00:00", "A.dll+1", "  A.dll+1\r\n", first))[0].predicted, "a lone prediction stays one");
+    }
     CrashHistory none;
     Appender a(buf, sizeof(buf));
     CHECK(!writeSeen(a, none, "A.dll+1", "", false), "no kept report: no line");
     for (int i = 0; i < 100; ++i) none.add({ "M" + std::to_string(i) + ".dll+1", "", "2026-01-01 00:00:00", false });
-    CHECK(none.count == CrashHistory::kMax && none.reports == 100, "a full table stays inside its bounds");
+    CHECK(none.count == CrashHistory::kMax && none.reports == 100 && none.partial, "a full table stays inside its bounds");
 }
 
 static void test_modules() {
@@ -437,6 +456,7 @@ static void test_modules() {
     ModuleRange r;
     copyName(r.name, "kernel32.dll");
     r.base = reinterpret_cast<std::uint64_t>(::GetModuleHandleW(L"kernel32.dll"));
+    r.size = reinterpret_cast<const IMAGE_NT_HEADERS64*>(r.base + static_cast<std::uint32_t>(reinterpret_cast<const IMAGE_DOS_HEADER*>(r.base)->e_lfanew))->OptionalHeader.SizeOfImage;
     describeModule(r);
     CHECK(std::string(r.version).starts_with("10.0.") && r.stamp && r.image && !r.mod[0], "version and build from the loaded file");
     char buf[256];
@@ -447,7 +467,9 @@ static void test_modules() {
     r.image = 0x123000;
     appendOwner(a, r, false);
     a.finish();
-    CHECK(std::string(buf) == "kernel32.dll: from the mod \"Some Mod\", version 1.2.3 [build 65A1B2C3-123000]", "the owner line");
+    CHECK(std::string(buf) == "kernel32.dll: from the mod \"Some Mod\", version 1.2.3 [build 65A1B2C3-00123000]", "the owner line");
+    CHECK(r.system && isSystemFile(L"\\Device\\HarddiskVolume3\\Windows\\System32\\winhttp.dll") && isSystemFile(L"\\Device\\X\\Game\\MSVCP140.dll") &&
+          !isSystemFile(L"\\Device\\X\\Game\\d3d11.dll") && !isSystemFile(L"\\Device\\X\\Mods\\Windows\\a.dll"), "Windows' own files by where they lie, not by name");
     ModuleRange bad;
     bad.base = 0x10000;
     describeModule(bad);

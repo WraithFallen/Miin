@@ -26,8 +26,9 @@ Last menu:   Menu closed: InventoryMenu, 2.4 s before
   SomePlugin.dll+4C1A
   ...
 --- Whose code that is ---
-  SomePlugin.dll: from the mod "Some Mod", version 1.2.0 [build 65A1B2C3-123000]
+  SomePlugin.dll: from the mod "Some Mod", version 1.2.0 [build 65A1B2C3-00123000]
   ...
+  Compared by: SomePlugin.dll+4C1A
 --- Functions (added at the next launch, from the mods' own .pdb files) ---
   SomePlugin.dll+4C1A = SomePlugin::UpdateTarget+2A, Update.cpp line 88
 ```
@@ -71,19 +72,23 @@ needs the Address Library file for exactly your version: without it the game sto
 ## Reading "Mod", "Seen before" and "Functions"
 
 - **Mod** is where the DLL that failed comes from. With Mod Organizer 2 that is the name of its folder. When every mod is
-  installed into one Data folder, it is the name the plugin gives itself.
-- **Seen before** compares with the kept reports (the newest 20). The same place in the same build of the same file counts
-  as the same crash. A crash inside Windows' own files is compared by the first code outside them. If the game was already
-  closing, the report says so: such a crash is untidy, but it did not end your play.
-- **Functions** are added when you start the game again, for mods that ship a `.pdb` file with their DLL. Nothing is
-  downloaded, and a file that changed since the crash is skipped, because its names would be wrong.
+  installed into one Data folder, the line is **Plugin**, the name the plugin gives itself, or **File** when it gives none.
+- **Seen before** compares places, not causes, with the kept reports (the newest 20). The same place in the same build of the
+  same file counts as the same crash; builds are told apart by the file's link time and size. Reports from before 0.1.14 do
+  not say which build it was, so on their own they only make it "probably". A crash inside Windows or the C++ runtime is
+  compared by the first code outside them. If the game was already closing, the report says so: such a crash is untidy, but
+  it did not end your play.
+- **Functions** are added when you start the game again, for mods that ship a `.pdb` file beside their DLL. Miin opens only
+  that file, and only when it is the one the DLL was built with. It sets up no download. A DLL that changed since the crash is
+  skipped, because its names would be wrong.
 
 ## What it cannot do
 
 - It records what happened. It does not name the guilty mod: "Mod" is where the crash surfaced, which is often not where it
   began, and being near a crash does not make something its cause.
 - A crash can be so sudden that no plugin gets to write anything, for example when the process is killed from outside.
-- "Code that was running" is read from the crashed thread. When it is damaged, Miin says so and lists candidates.
+- "Code that was running" is read from the crashed thread. When nothing but the crash itself can be read, Miin says so and
+  lists addresses found on the stack, if there are any. When the list breaks off later, Miin says that too if it noticed.
 - A freeze capture is one look at each thread, taken one after the other, with threads at the same place grouped together. The freeze key works while another window is
   in front too, so pick a key you do not use elsewhere (`HangDumpKey`).
 - With the game window in the background the game may stop drawing on purpose. The freeze log notes whether the window
@@ -104,7 +109,7 @@ is healthy.
 Some crashes reach no handler at all. Windows looks for one by walking back through the callers, and code that a plugin
 wrote at run time often lacks the data for that walk. The game then vanishes without any crash log. Miin makes the same
 walk first, and writes its report when it finds that nobody will be asked. That is a prediction, and such a report says so:
-if the game went on, the error was handled after all. Miin writes at most three of these in a session. When the walk gives no clear answer Miin stays silent, so some of these
+if the game went on, the error was handled after all. Miin writes at most three of these in a session. "Seen before" counts them apart, as "only predicted". When the walk gives no clear answer Miin stays silent, so some of these
 crashes still leave nothing.
 
 ## MiinWatch (optional)
@@ -157,6 +162,8 @@ returns the length it needs without the closing zero, or -1 after an error (see 
 
 ## Licence
 
-GPL-3.0-or-later, see [LICENSE](LICENSE). Credits and third-party notices: [NOTICE.md](NOTICE.md).
+Copyright (C) 2026 WraithFallen. GPL-3.0-or-later, see [LICENSE](LICENSE). The source of every download, the libraries
+it is linked with included, stands beside it on the [releases](https://github.com/WraithFallen/Miin/releases) page as
+`Miin-<version>-source.zip`. Credits and third-party notices: [NOTICE.md](NOTICE.md).
 
 This is a snapshot of a personal project, written with AI assistance and shared as is.

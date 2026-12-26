@@ -55,7 +55,7 @@ namespace {
     // Walk the stack from the CRASH's own registers, so the first entry is the crash and no handler frame is in it.
     // (RtlCaptureStackBackTrace can return nothing on a real crash.) Windows does
     // the same lookups to dispatch the exception, so this adds no new lock risk. A bad stack ends the walk.
-    std::size_t unwindFrom(const CONTEXT& a_ctx, std::uint64_t* a_out, std::size_t a_max) noexcept {
+    std::size_t unwindFrom(const CONTEXT& a_ctx, std::uint64_t* a_out, std::size_t a_max, bool& a_cut) noexcept {
         static CONTEXT s_ctx;   // 1.2 KB: not on what may be the last pages of an overflowed stack
         std::size_t n = 0;
         __try {
@@ -76,6 +76,7 @@ namespace {
                 }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            a_cut = true;
         }
         return n;
     }
@@ -266,56 +267,37 @@ void Module1_CrashContext::onCrash(EXCEPTION_POINTERS* a_xp) noexcept {
         w.finish();
         core.writeLine(sl);
     }
-    // The mod, and whether this crash is an old acquaintance. A crash inside Windows is compared by its first caller
-    // outside it, so only then is the stack walked this early.
-    std::size_t got = 0;
-    bool walked = false;
-    const auto walk = [&] {
-        if (!walked) {
-            walked = true;
-            got = a_xp && a_xp->ContextRecord ? unwindFrom(*a_xp->ContextRecord, frames, 64) : 0;
+    // The mod, and whether this crash is an old acquaintance. A crash inside Windows is known by its first caller outside,
+    // and that needs the walk, so it waits until everything that needs none is written.
+    static char s_place[96], s_build[24];
+    const auto seen = [&](const ModuleRange& m, std::uint64_t a_spot, bool a_caller) {
+        Appender p(s_place, sizeof(s_place));
+        appendAddr(p, ctx, a_spot);
+        p.finish();
+        Appender b(s_build, sizeof(s_build));
+        appendBuild(b, m);
+        b.finish();
+        Appender a(sl, sizeof(sl));
+        if (writeSeen(a, core.history, s_place, s_build, a_caller)) {
+            a.finish();
+            core.writeLine(sl);
         }
     };
-    if (ctx.modules && at) {
-        const auto* m = ctx.modules->find(at);
-        const auto* own = m;
-        std::uint64_t spot = at;
-        if (!m || isWindowsModule(m->name)) {
-            own = nullptr;
-            walk();
-            for (std::size_t i = 0; i < got && !own; ++i) {
-                const auto* f = ctx.modules->find(frames[i]);
-                if (f && !isWindowsModule(f->name)) {
-                    own = f;
-                    spot = frames[i];
-                }
-            }
-        }
-        if (m && m == own && !isGame(*m) && (m->mod[0] || m->version[0])) {
+    const auto* here = ctx.modules && at ? ctx.modules->find(at) : nullptr;
+    const bool known = here && !here->system;
+    if (known) {
+        if (!isGame(*here) && (here->mod[0] || here->plugin[0] || here->version[0])) {
             Appender a(sl, sizeof(sl));
-            a.str("Mod:         ");
-            a.str(m->mod[0] ? m->mod : m->name);
-            if (m->version[0]) {
+            a.str(here->mod[0] ? "Mod:         " : here->plugin[0] ? "Plugin:      " : "File:        ");
+            a.str(here->mod[0] ? here->mod : here->plugin[0] ? here->plugin : here->name);
+            if (here->version[0]) {
                 a.str(", version ");
-                a.str(m->version);
+                a.str(here->version);
             }
             a.finish();
             core.writeLine(sl);
         }
-        if (own) {
-            char place[96], build[24];
-            Appender p(place, sizeof(place));
-            appendAddr(p, ctx, spot);
-            p.finish();
-            Appender b(build, sizeof(build));
-            appendBuild(b, *own);
-            b.finish();
-            Appender a(sl, sizeof(sl));
-            if (writeSeen(a, core.history, place, build, own != m)) {
-                a.finish();
-                core.writeLine(sl);
-            }
-        }
+        seen(*here, at, false);
     }
     if (gameClosing()) {
         core.writeLine("Closing:     yes, the game was already shutting down");
@@ -329,7 +311,8 @@ void Module1_CrashContext::onCrash(EXCEPTION_POINTERS* a_xp) noexcept {
     writeTimeline(ctx, s_crumbs, n, 40);
 
     core.writeLine("--- Code that was running (crash first, then its callers) ---");
-    walk();
+    bool cut = false;
+    const std::size_t got = a_xp && a_xp->ContextRecord ? unwindFrom(*a_xp->ContextRecord, frames, 64, cut) : 0;
     const auto exeBase = core.exeBase();  // cached; no loader lock on the fault path
     for (std::size_t i = 0; i < got;) {
         std::size_t j = i + 1;
@@ -346,13 +329,25 @@ void Module1_CrashContext::onCrash(EXCEPTION_POINTERS* a_xp) noexcept {
         a.finish();
         core.writeLine(sl);
     }
+    if (cut && got > 1) {
+        core.writeLine("  (the list ends here because the stack could not be read any further)");
+    }
     if (ctx.modules && got) {   // the owner of each file above, once; Windows' own files are left out
+        const ModuleRange* by = known ? here : nullptr;
+        std::uint64_t spot = at;
+        for (std::size_t i = 0; i < got && !by; ++i) {
+            const auto* f = ctx.modules->find(frames[i]);
+            if (f && !f->system) {
+                by = f;
+                spot = frames[i];
+            }
+        }
         bool head = false;
         for (std::size_t i = 0; i < got; ++i) {
             const auto* m = ctx.modules->find(frames[i]);
-            bool seen = !m || isWindowsModule(m->name);
-            for (std::size_t j = 0; j < i && !seen; ++j) seen = ctx.modules->find(frames[j]) == m;
-            if (seen) continue;
+            bool skip = !m || m->system;
+            for (std::size_t j = 0; j < i && !skip; ++j) skip = ctx.modules->find(frames[j]) == m;
+            if (skip) continue;
             if (!head) {
                 head = true;
                 core.writeLine(kOwnerHead.data());
@@ -362,6 +357,14 @@ void Module1_CrashContext::onCrash(EXCEPTION_POINTERS* a_xp) noexcept {
             appendOwner(a, *m, isGame(*m));
             a.finish();
             core.writeLine(sl);
+        }
+        if (by) {
+            Appender a(sl, sizeof(sl));
+            a.str(kGoesBy.data());
+            appendAddr(a, ctx, spot);
+            a.finish();
+            core.writeLine(sl);
+            if (!known) seen(*by, spot, true);
         }
     }
     // RSP manual-scan fallback : when the unwinder

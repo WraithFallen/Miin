@@ -51,7 +51,9 @@ struct ModuleRange {
     std::uint64_t base = 0;
     std::uint64_t size = 0;
     char name[64]{};
-    char mod[kModName]{};    // the mod's folder, or the plugin's own name; empty when unknown
+    char mod[kModName]{};    // the mod's folder; empty when unknown
+    char plugin[kModName]{}; // what the plugin calls itself; empty when it says nothing
+    bool system = false;     // a file of Windows or of the C++ runtime
     char version[24]{};
     std::uint32_t stamp = 0;   // build: link time and image size
     std::uint32_t image = 0;
@@ -160,14 +162,14 @@ inline void appendAddr(Appender& a, const ReportCtx& c, std::uint64_t a_addr) no
     a.hex(off, digits);
 }
 
-// "65A1B2C3-123000": tells one build of a file from another
+// "65A1B2C3-00123000", link time and size: tells one build of a file from another in all but contrived cases
 inline void appendBuild(Appender& a, const ModuleRange& m) noexcept {
     a.hex(m.stamp, 8);
     a.ch('-');
-    a.hex(m.image, 6);
+    a.hex(m.image, 8);
 }
 
-// "SomePlugin.dll: from the mod "Some Mod", version 1.2.3 [build 65A1B2C3-123000]"
+// "SomePlugin.dll: from the mod "Some Mod", version 1.2.3 [build 65A1B2C3-00123000]"
 inline void appendOwner(Appender& a, const ModuleRange& m, bool a_game) noexcept {
     a.str(m.name);
     a.str(": ");
@@ -176,6 +178,10 @@ inline void appendOwner(Appender& a, const ModuleRange& m, bool a_game) noexcept
     } else if (m.mod[0]) {
         a.str("from the mod \"");
         a.str(m.mod);
+        a.ch('"');
+    } else if (m.plugin[0]) {
+        a.str("the plugin \"");
+        a.str(m.plugin);
         a.ch('"');
     } else {
         a.str("mod not known");

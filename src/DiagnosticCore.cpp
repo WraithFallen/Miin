@@ -17,11 +17,12 @@ namespace miin {
 
 namespace {
     // A report is 5 to 20 KB; the cap only keeps a strange file from slowing the launch.
-    std::string readHead(const std::filesystem::path& a_path) {
+    std::string readHead(const std::filesystem::path& a_path, bool& a_whole) {
         std::ifstream f(a_path, std::ios::binary);
         std::string s(256 * 1024, '\0');
         f.read(s.data(), static_cast<std::streamsize>(s.size()));
         s.resize(static_cast<std::size_t>(f.gcount()));
+        a_whole = !s.empty() && f.eof();
         return s;
     }
 }
@@ -71,10 +72,13 @@ void DiagnosticCore::preOpenLog() noexcept {
     try {
         kept = keepPreviousLog(path, kKeepReports, &keptReport);
         for (const auto& old : keptLogs(path)) {
-            for (const auto& r : parseReports(readHead(old))) {
+            bool whole = false;
+            const auto reports = parseReports(readHead(old, whole));
+            history.partial = history.partial || !whole;
+            for (const auto& r : reports) {
                 history.add(r);
                 if (old == keptReport && !r.spot.empty()) {
-                    logger::warn("Miin: the previous launch crashed at {}{}", r.spot, r.closing ? ", while closing" : "");
+                    logger::warn("Miin: the previous launch {} at {}{}", r.predicted ? "possibly crashed" : "crashed", r.spot, r.closing ? ", while closing" : "");
                 }
             }
         }
@@ -119,7 +123,8 @@ void DiagnosticCore::buildModules() noexcept {
             r.name[k] = me.szModule[k] < 128 ? static_cast<char>(me.szModule[k]) : '?';
         }
         const auto* known = before ? before->find(r.base) : nullptr;
-        if (known && known->base == r.base && known->size == r.size && !std::strcmp(known->name, r.name)) {
+        if (known && known->base == r.base && known->size == r.size && !std::strcmp(known->name, r.name) &&
+            detail::buildOf(r.base, r.stamp, r.image) && r.stamp == known->stamp && r.image == known->image) {
             r = *known;
         } else {
             try {
@@ -152,8 +157,14 @@ void DiagnosticCore::writeRaw(const char* a_str, std::size_t a_len) noexcept {
     if (m_log == INVALID_HANDLE_VALUE || !a_str) {
         return;
     }
-    DWORD written = 0;
-    ::WriteFile(m_log, a_str, static_cast<DWORD>(a_len), &written, nullptr);
+    while (a_len) {
+        DWORD written = 0;
+        if (!::WriteFile(m_log, a_str, static_cast<DWORD>(a_len), &written, nullptr) || !written || written > a_len) {
+            return;
+        }
+        a_str += written;
+        a_len -= written;
+    }
 }
 
 void DiagnosticCore::writeLine(const char* a_cstr) noexcept {

@@ -28,12 +28,14 @@ struct StallWatch {
     std::uint64_t stallMs = 2000, loadStallMs = 60000, armTick = 0;
 
     bool inStall = false, loadingNow = false;
+    bool skipped = false;   // this poll could judge nothing (no frame hook, no frame yet, a hook that passes nothing on)
     std::uint64_t stalls = 0, stallFrom = 0;
 
     // One poll. True when a freeze starts.
     template <class Env>
     bool tick(Env& env, std::uint64_t a_logMax) noexcept {
         bool started = false;
+        skipped = true;
         char text[200];
         const std::uint64_t now = env.now();
 
@@ -106,6 +108,7 @@ struct StallWatch {
                 return started;
             }
         }
+        skipped = false;
         // The game draws no frame behind a loading screen, so after one the clock starts when it closed. Counting from the
         // last frame before it made every load over StallMs look like a freeze.
         const std::uint64_t since = (std::max)(last, env.loadCloseTick());

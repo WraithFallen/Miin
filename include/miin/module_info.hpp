@@ -36,6 +36,16 @@ inline void copyUtf8(char (&a_dst)[N], std::wstring a_s) noexcept {
     a_dst[n > 0 ? n : 0] = '\0';
 }
 
+// A file under the Windows folder, or a C++ runtime file wherever it lies. A d3d11.dll in the game folder is neither.
+inline bool isSystemFile(std::wstring_view a_path) {
+    std::wstring low(a_path);
+    std::transform(low.begin(), low.end(), low.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    const auto name = low.substr(low.rfind(L'\\') + 1);
+    if (name.starts_with(L"vcruntime") || name.starts_with(L"msvcp") || name == L"ucrtbase.dll") return true;
+    const auto dir = low.find(L"\\windows\\");   // "\device\harddiskvolume3\windows\..."
+    return low.starts_with(L"\\device\\") && dir != std::wstring::npos && low.find(L'\\', 8) == dir;
+}
+
 namespace detail {
     // The parts that read another module's memory. No C++ objects in these frames.
     inline bool fileVersion(HMODULE a_mod, std::uint16_t (&a_v)[4]) noexcept {
@@ -93,17 +103,23 @@ namespace detail {
 }
 
 inline void describeModule(ModuleRange& a_r) {
-    const auto mod = reinterpret_cast<HMODULE>(a_r.base);
-    detail::buildOf(a_r.base, a_r.stamp, a_r.image);
+    // Hold the file while it is read: another thread may be unloading it, and something else may move in at its address.
+    HMODULE mod = nullptr;
+    if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(a_r.base), &mod) || !mod) return;
+    struct Free { HMODULE m; ~Free() { ::FreeLibrary(m); } } hold{ mod };
+    if (reinterpret_cast<std::uint64_t>(mod) != a_r.base || !detail::buildOf(a_r.base, a_r.stamp, a_r.image) || a_r.image != a_r.size) {
+        a_r.stamp = a_r.image = 0;
+        return;
+    }
     wchar_t path[1024];
     if (const DWORD n = ::K32GetMappedFileNameW(::GetCurrentProcess(), mod, path, 1024); n && n < 1024) {
-        copyUtf8(a_r.mod, modFolder(std::wstring_view(path, n)));
+        const std::wstring_view p(path, n);
+        copyUtf8(a_r.mod, modFolder(p));
+        a_r.system = isSystemFile(p);
     }
     std::uint16_t v[4]{}, own[4]{};
-    char says[kModName]{};
     const bool file = detail::fileVersion(mod, v);
-    const bool plugin = detail::pluginSays(mod, own, says);
-    if (plugin && !a_r.mod[0]) copyName(a_r.mod, says);
+    const bool plugin = detail::pluginSays(mod, own, a_r.plugin);
     if (file || plugin) {
         const auto& u = file ? v : own;
         Appender a(a_r.version, sizeof(a_r.version));
