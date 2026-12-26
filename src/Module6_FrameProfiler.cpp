@@ -4,6 +4,7 @@
 #include "DiagnosticCore.h"
 #include "MiinIni.h"
 #include "miin/format.hpp"
+#include "miin/limits.hpp"
 
 #include <intrin.h>   // __rdtsc
 #include <psapi.h>    // K32GetProcessMemoryInfo (kernel32 export, PSAPI_VERSION 2)
@@ -84,10 +85,10 @@ namespace {
     }
 
     bool readM6(std::uint64_t& a_hitchUs, std::uint32_t& a_traceMs) {
-        // Shared flat-INI reader; defaults pass through untouched on absence.
+        // Shared flat-INI reader. The defaults stand here in full, so test_core can compare them with Miin.ini.
         const auto ini = miin::ini::readFlat();
-        a_hitchUs = miin::ini::number(ini, "framehitchms", a_hitchUs / 1000ull) * 1000ull;
-        const unsigned long long sec = miin::ini::number(ini, "frametracesec", a_traceMs / 1000u);
+        a_hitchUs = miin::ini::number(ini, "framehitchms", 50) * 1000ull;
+        const unsigned long long sec = miin::ini::number(ini, "frametracesec", 0);
         a_traceMs = (sec > 4294967ull) ? 4294967000u                       // clamp: no u32 *1000 wrap
                                        : static_cast<std::uint32_t>(sec * 1000ull);  // 0 = off
         return miin::ini::flag(ini, "frameprofiler", true);
@@ -128,7 +129,7 @@ bool Module6_FrameProfiler::installHook() noexcept {
     // as another game version, skips the hook and says so in the log.
     // Asked first: on a version without these ids the lookup itself would end the game.
     const auto ver = REL::Module::get().version();
-    if (ver != REL::Version(1, 5, 97, 0) && ver != REL::Version(1, 6, 1170, 0)) {
+    if (!frameHookKnown(ver[0], ver[1], ver[2], ver[3])) {
         logger::warn("Miin M6: game version {} is not supported by the frame hook (1.5.97 and 1.6.1170 are). Hook SKIPPED, "
                      "so there is no frame timing or freeze log.", ver.string("."));
         return false;

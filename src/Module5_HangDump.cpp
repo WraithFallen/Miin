@@ -9,6 +9,9 @@
 #include "miin/format.hpp"
 #include "miin/record.hpp"
 #include "miin/heartbeat.hpp"
+#include "miin/keep_log.hpp"
+#include "miin/limits.hpp"
+#include "miin/stall.hpp"
 
 #include <TlHelp32.h>
 
@@ -129,13 +132,7 @@ namespace {
             return INVALID_HANDLE_VALUE;
         }
         const auto path = (*dir / a_name).wstring();
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
-            const ULONGLONG sz = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-            if (sz > 8ull * 1024 * 1024) {
-                ::DeleteFileW(path.c_str());
-            }
-        }
+        dropIfOver(path, kGrowingLogMax);
         return ::CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
                              FILE_ATTRIBUTE_NORMAL, nullptr);
     }
@@ -147,7 +144,7 @@ namespace {
         char name[64]{};
     };
     constexpr std::size_t kMaxMods = 768;
-    constexpr std::size_t kMaxThreads = 512;
+    constexpr std::size_t kMaxThreads = kMaxDumpThreads;
 
     // File-scope statics: only the single watchdog thread ever calls doDump(), serially,
     // so no synchronization is needed and we avoid large stack frames / heap in the walk.
@@ -485,162 +482,41 @@ void Module5_HangDump::watchdogLoop() noexcept {
     }
 }
 
-// The stall watch (idea: TheWatcher and Hitch Hunter): runs on the watchdog every ~150 ms, heap-free.
-//  * A STALL EPISODE starts when no frame has finished for StallMs (LoadStallMs while a load is open: a long load is
-//    "slow, not frozen") and ENDS with a "recovered" line when frames resume.
-// * Lengths are EXACT, not poll-sampled: M6 keeps the largest frame-end-to-frame-end gap since the
-//    last take, and this function takes it every poll. A recovered episode's length is the largest gap taken since it
-//    began; a load's longest gap is the largest taken while it was open (plus the gap still open at its end).
-// * Loads come from M1 as COUNTED open/close events with their own ticks, so a load that opens and
-//    closes between two polls is still recorded, with its true duration, and still marks the stall as during_load.
-// * A load whose close never arrives stops raising the threshold after kLoadStuckMs, logged once.
-//  * Detail is capped per session (StallLogMax episodes); later episodes are counted, and the total is written on every
-// load end and every 10th uncapped episode. The optional auto hang dump (StallAutoDump=1) is capped by
-// StallDumpMax and skips the dump's spdlog note.
-//  * Each start line says whether the game window had focus: an alt-tabbed game may stop updating, which is not a
-//    freeze. It is reported, never suppressed.
+// The freeze log's decisions are in miin/stall.hpp; this gives them the clock, the frame hook and the load events.
 void Module5_HangDump::stallTick() noexcept {
-    constexpr std::uint64_t kLoadStuckMs = 600000;   // 10 min open with no close = treat as a missed close
-    static bool inStall = false, armedNoted = false, stuckNoted = false, capNoted = false;
-    static std::uint32_t seenOpens = 0, seenCloses = 0;
-    static std::uint64_t stallFrom = 0, stallGap = 0, loadGap = 0, stalls = 0, dumps = 0, unlogged = 0;
-    char text[200];
-    auto& m6 = Module6_FrameProfiler::Get();
-    const std::uint64_t now = ::GetTickCount64();
-
-    // Loads first, even before the first frame.
-    const std::uint32_t opens = m_loadOpens.load(std::memory_order_acquire);
-    const std::uint32_t closes = m_loadCloses.load(std::memory_order_acquire);
-    const std::uint64_t taken = m6.hooked() ? m6.takeMaxGap() : 0;   // ONE reader: every consumer shares this take
-    if (taken > stallGap) stallGap = taken;
-    if (taken > loadGap) loadGap = taken;
-    const bool loadSeen = opens != seenOpens;   // a load opened since the last poll (maybe already closed again)
-    if (opens != seenOpens) {
-        Appender a(text, sizeof(text));
-        a.str("load #"); a.dec(opens); a.str(" start at_tick="); a.dec(m_loadOpenTick.load(std::memory_order_relaxed));
-        if (opens - seenOpens > 1) { a.str(" (loads since last poll: "); a.dec(opens - seenOpens); a.ch(')'); }
-        a.finish();
-        stallLine(text);
-        seenOpens = opens;
-        loadGap = taken;
-        stuckNoted = false;
+    struct Env {
+        Module5_HangDump& m;
+        Module6_FrameProfiler& m6 = Module6_FrameProfiler::Get();
+        std::uint64_t now() const noexcept { return ::GetTickCount64(); }
+        std::uint32_t loadOpens() const noexcept { return m.m_loadOpens.load(std::memory_order_acquire); }
+        std::uint32_t loadCloses() const noexcept { return m.m_loadCloses.load(std::memory_order_acquire); }
+        std::uint64_t loadOpenTick() const noexcept { return m.m_loadOpenTick.load(std::memory_order_relaxed); }
+        std::uint64_t loadCloseTick() const noexcept { return m.m_loadCloseTick.load(std::memory_order_relaxed); }
+        bool loading() const noexcept { return m.m_loading.load(std::memory_order_relaxed); }
+        bool hooked() const noexcept { return m6.hooked(); }
+        bool hookReplaced() const noexcept { return m6.hookReplaced(); }
+        std::uint64_t takeMaxGap() noexcept { return m6.takeMaxGap(); }
+        std::uint64_t lastFrameTick() const noexcept { return m6.lastFrameTick(); }
+        bool foreground() const noexcept { return g_gameWnd && ::GetForegroundWindow() == g_gameWnd; }
+        void line(const char* a_text) noexcept { stallLine(a_text); }
+    } env{ *this };
+    static StallWatch s_watch;
+    static std::uint64_t dumps = 0;
+    s_watch.stallMs = m_stallMs;
+    s_watch.loadStallMs = m_loadStallMs;
+    s_watch.armTick = m_armTick;
+    const std::uint32_t logMax = m_logMax;
+    if (s_watch.tick(env, logMax) && m_autoDump && dumps < m_dumpMax && g_dumpLog != INVALID_HANDLE_VALUE) {
+        ++dumps;
+        doDump(true);   // suspends every thread one at a time: opt-in and capped; no spdlog note
     }
-    if (closes != seenCloses && m_loadOpenTick.load(std::memory_order_relaxed) == 0) {
-        seenCloses = closes;   // the game closes a loading menu at startup that never reported opening
+    if (m_sample && env.hooked() && env.lastFrameTick()) {
+        sampleTick(s_watch.inStall, s_watch.stalls, s_watch.stalls <= logMax);
     }
-    if (closes != seenCloses) {
-        const std::uint64_t o = m_loadOpenTick.load(std::memory_order_relaxed);
-        const std::uint64_t c = m_loadCloseTick.load(std::memory_order_relaxed);
-        const std::uint64_t last = m6.lastFrameTick();
-        const std::uint64_t openGap = (last && c > last) ? c - last : 0;   // a gap still open when the load ended
-        Appender a(text, sizeof(text));
-        a.str("load #"); a.dec(opens); a.str(" end at_tick="); a.dec(c); a.str(": duration_ms="); a.dec(c > o ? c - o : 0);
-        a.str(" longest_frame_gap_ms="); a.dec(loadGap > openGap ? loadGap : openGap);
-        a.str(" stalls_total="); a.dec(stalls); a.str(" stalls_over_cap="); a.dec(unlogged);
-        a.finish();
-        stallLine(text);
-        seenCloses = closes;
-    }
-
-    if (!m6.hooked()) {
-        if (!armedNoted && m6.lastFrameTick() == 0 && now > m_armTick + 60000) {
-            armedNoted = true;   // a minute after arming with no frame: say plainly that nothing is being watched
-            stallLine("stall watch INERT: no frame hook (FrameProfiler hook not installed); no stalls can be seen");
-        }
-        return;
-    }
-    if (!armedNoted) {
-        armedNoted = true;
-        stallLine("stall watch live: frame hook installed");
-    }
-    const std::uint64_t last = m6.lastFrameTick();
-    if (last == 0) {
-        static bool noFrameNoted = false;
-        if (!noFrameNoted && now > m_armTick + 60000) {
-            noFrameNoted = true;
-            stallLine(m6.hookReplaced() ? "no frame seen for a minute: another plugin replaced Miin's frame hook; no freezes can be seen"
-                                        : "no frame seen for a minute; no freezes can be seen until one is");
-        }
-        return;  // no frame yet
-    }
-    // Another plugin can change the same call after Miin. Most pass the call on, and frames keep coming. If none came since
-    // the change, silence says nothing about the game, so no freeze is reported.
-    static std::uint64_t replacedAt = 0;
-    static bool passedOn = false, replacedNoted = false;
-    if (!passedOn && m6.hookReplaced()) {
-        if (!replacedAt) {
-            replacedAt = last;
-        } else if (last != replacedAt) {
-            passedOn = true;
-        } else if (!inStall && now - last >= m_stallMs) {
-            if (!replacedNoted) {
-                replacedNoted = true;
-                stallLine("another plugin replaced Miin's frame hook and no frame came since: freezes can no longer be seen");
-            }
-            return;
-        }
-    }
-    // The game draws no frame behind a loading screen, so after one the clock starts when it closed. Counting from the
-    // last frame before it made every load over StallMs look like a freeze.
-    const std::uint64_t since = (std::max)(last, m_loadCloseTick.load(std::memory_order_relaxed));
-    const std::uint64_t age = now > since ? now - since : 0;
-    bool loading = m_loading.load(std::memory_order_relaxed);
-    if (loading && now - m_loadOpenTick.load(std::memory_order_relaxed) > kLoadStuckMs) {
-        if (!stuckNoted) {
-            stuckNoted = true;
-            stallLine("loading menu open for over 600 s with no close: using StallMs again until the next load");
-        }
-        loading = false;
-    }
-    g_hbLoading = loading;
-
-    // Recovery first, then a fresh threshold check in the SAME poll.
-    if (inStall && last != stallFrom) {
-        inStall = false;
-        if (stalls <= m_logMax) {
-            Appender a(text, sizeof(text));
-            a.str("stall #"); a.dec(stalls); a.str(" recovered: longest_frame_gap_ms="); a.dec(stallGap);
-            a.finish();
-            stallLine(text);
-        } else if (unlogged % 10 == 0) {
-            Appender a(text, sizeof(text));
-            a.str("stalls over the StallLogMax cap so far: "); a.dec(unlogged); a.str(" (total "); a.dec(stalls); a.ch(')');
-            a.finish();
-            stallLine(text);
-        }
-    }
-    const std::uint64_t thr = (loading || loadSeen) ? m_loadStallMs : m_stallMs;
-    if (!inStall && age >= thr) {
-        inStall = true;
-        stallFrom = last;
-        stallGap = 0;
-        ++stalls;
-        if (stalls <= m_logMax) {
-            const bool fg = g_gameWnd && ::GetForegroundWindow() == g_gameWnd;
-            Appender a(text, sizeof(text));
-            a.str("stall #"); a.dec(stalls); a.str(" start: no frame for "); a.dec(age); a.str(" ms (threshold ");
-            a.dec(thr); a.str(") during_load="); a.dec((loading || loadSeen) ? 1 : 0); a.str(" foreground=");
-            a.dec(fg ? 1 : 0);
-            a.finish();
-            stallLine(text);
-        } else {
-            ++unlogged;
-            if (!capNoted) {
-                capNoted = true;
-                stallLine("stall log cap reached (StallLogMax): further episodes are counted only");
-            }
-        }
-        if (m_autoDump && dumps < m_dumpMax && g_dumpLog != INVALID_HANDLE_VALUE) {
-            ++dumps;
-            doDump(true);   // suspends every thread one at a time: opt-in and capped; no spdlog note
-        }
-    }
-    if (m_sample) {
-        sampleTick(inStall, stalls, stalls <= m_logMax);
-    }
-    g_hbInStall = inStall;   // published on every watchdog poll
-    g_hbStallNo = stalls;
-    g_hbStallFrom = stallFrom;
+    g_hbLoading = s_watch.loadingNow;   // published on every watchdog poll
+    g_hbInStall = s_watch.inStall;
+    g_hbStallNo = s_watch.stalls;
+    g_hbStallFrom = s_watch.stallFrom;
 }
 
 // ── sampling the main thread during a stall (idea: TheWatcher) ──

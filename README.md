@@ -12,6 +12,8 @@ Raw:         code=C0000005 at=00007FF91A2B4C1A
 When:        2026-01-05 21:47:48
 What:        bad memory access, reading 00000000 (close to zero: usually an empty pointer)
 Where:       SomePlugin.dll+4C1A, on a background thread
+Mod:         Some Mod, version 1.2.0
+Seen before: yes, 3 kept reports end in the same place, from 2025-12-28 20:11:03 to 2026-01-04 19:32:40
 Last place:  Whiterun, outdoors (cell 00009655 Skyrim.esm), entered 13.2 s before
 Loading:     no, the last loading screen closed 12.0 s before
 Last menu:   Menu closed: InventoryMenu, 2.4 s before
@@ -23,6 +25,11 @@ Last menu:   Menu closed: InventoryMenu, 2.4 s before
 --- Code that was running (crash first, then its callers) ---
   SomePlugin.dll+4C1A
   ...
+--- Whose code that is ---
+  SomePlugin.dll: from the mod "Some Mod", version 1.2.0 [build 65A1B2C3-123000]
+  ...
+--- Functions (added at the next launch, from the mods' own .pdb files) ---
+  SomePlugin.dll+4C1A = SomePlugin::UpdateTarget+2A, Update.cpp line 88
 ```
 
 It runs beside a crash logger and does not replace one. Keep [Crash Logger SSE AE
@@ -49,9 +56,11 @@ started afresh. The next launch renames a crash report to
 ## Install
 
 1. You need [SKSE](https://skse.silverlock.org/) and [Address Library for SKSE
-   Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444).
-2. This repository holds source only, so build `Miin.dll` first (see below).
-3. Put `Miin.dll` in `Data\SKSE\Plugins`. `Miin.ini` is optional: it lists every setting at its default, with an
+   Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444), and the current [Visual C++ runtime
+   (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) if you do not have it.
+2. Download `Miin-<version>.zip` from the [releases](https://github.com/WraithFallen/Miin/releases) and install it with your
+   mod manager, or build it yourself (see below).
+3. By hand: put `Miin.dll` in `Data\SKSE\Plugins`. `Miin.ini` is optional: it lists every setting at its default, with an
    explanation. Keep `Miin.pdb` beside the DLL if you want crash logs to name Miin's own functions.
 
 **Tested on Skyrim 1.6.1170 only**, on one machine, with a large modlist. The code also has the numbers for 1.5.97, but
@@ -59,9 +68,20 @@ the current version has not been run there. On every other version Miin leaves t
 `Miin.log`; the freeze log and frame timing are then off. The rest is meant to work there but is untested, VR included, and
 needs the Address Library file for exactly your version: without it the game stops at startup.
 
+## Reading "Mod", "Seen before" and "Functions"
+
+- **Mod** is where the DLL that failed comes from. With Mod Organizer 2 that is the name of its folder. When every mod is
+  installed into one Data folder, it is the name the plugin gives itself.
+- **Seen before** compares with the kept reports (the newest 20). The same place in the same build of the same file counts
+  as the same crash. A crash inside Windows' own files is compared by the first code outside them. If the game was already
+  closing, the report says so: such a crash is untidy, but it did not end your play.
+- **Functions** are added when you start the game again, for mods that ship a `.pdb` file with their DLL. Nothing is
+  downloaded, and a file that changed since the crash is skipped, because its names would be wrong.
+
 ## What it cannot do
 
-- It records what happened. It does not name the guilty mod, and being near a crash does not make something its cause.
+- It records what happened. It does not name the guilty mod: "Mod" is where the crash surfaced, which is often not where it
+  began, and being near a crash does not make something its cause.
 - A crash can be so sudden that no plugin gets to write anything, for example when the process is killed from outside.
 - "Code that was running" is read from the crashed thread. When it is damaged, Miin says so and lists candidates.
 - A freeze capture is one look at each thread, taken one after the other, with threads at the same place grouped together. The freeze key works while another window is

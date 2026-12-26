@@ -45,10 +45,16 @@ struct PluginNames {
     }
 };
 
+inline constexpr std::size_t kModName = 96;
+
 struct ModuleRange {
     std::uint64_t base = 0;
     std::uint64_t size = 0;
     char name[64]{};
+    char mod[kModName]{};    // the mod's folder, or the plugin's own name; empty when unknown
+    char version[24]{};
+    std::uint32_t stamp = 0;   // build: link time and image size
+    std::uint32_t image = 0;
 };
 
 struct ModuleTable {
@@ -152,6 +158,35 @@ inline void appendAddr(Appender& a, const ReportCtx& c, std::uint64_t a_addr) no
     int digits = 1;
     while (digits < 16 && (off >> (digits * 4))) ++digits;
     a.hex(off, digits);
+}
+
+// "65A1B2C3-123000": tells one build of a file from another
+inline void appendBuild(Appender& a, const ModuleRange& m) noexcept {
+    a.hex(m.stamp, 8);
+    a.ch('-');
+    a.hex(m.image, 6);
+}
+
+// "SomePlugin.dll: from the mod "Some Mod", version 1.2.3 [build 65A1B2C3-123000]"
+inline void appendOwner(Appender& a, const ModuleRange& m, bool a_game) noexcept {
+    a.str(m.name);
+    a.str(": ");
+    if (a_game) {
+        a.str("the game");
+    } else if (m.mod[0]) {
+        a.str("from the mod \"");
+        a.str(m.mod);
+        a.ch('"');
+    } else {
+        a.str("mod not known");
+    }
+    if (m.version[0]) {
+        a.str(", version ");
+        a.str(m.version);
+    }
+    a.str(" [build ");
+    appendBuild(a, m);
+    a.ch(']');
 }
 
 inline const char* crashKind(std::uint32_t a_code) noexcept {

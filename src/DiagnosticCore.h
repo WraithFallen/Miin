@@ -1,5 +1,6 @@
 #pragma once
 #include "IDiagnosticModule.h"
+#include "miin/history.hpp"
 #include "miin/record.hpp"
 #include "miin/report.hpp"
 #include "miin/ring.hpp"
@@ -7,6 +8,7 @@
 #include <Windows.h>
 #include <atomic>
 #include <cstddef>
+#include <filesystem>
 
 namespace miin {
 
@@ -80,6 +82,9 @@ public:
     PluginNames plugins;
     void buildModules() noexcept;     // kPostLoad and kDataLoaded: which DLL owns an address
     const ModuleTable* modules() const noexcept { return m_modules2.load(std::memory_order_acquire); }
+    CrashHistory history;             // the kept reports, read once when the log is opened
+    std::filesystem::path keptReport; // the previous launch's report, when there was one (SymbolPass names its code)
+    std::atomic<const bool*> closing{nullptr};   // the game's own "quit" flag, set at kDataLoaded
     // "now" on both clocks plus the tables; a_line receives the report's lines
     ReportCtx reportCtx(void (*a_line)(const char*) noexcept) const noexcept;
 

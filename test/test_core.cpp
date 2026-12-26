@@ -5,12 +5,22 @@
 #define NOMINMAX
 #include "miin/reachable.hpp"
 #include "miin/keep_log.hpp"
+#include "miin/history.hpp"
+#include "miin/limits.hpp"
+#include "miin/module_info.hpp"
+#include "miin/stall.hpp"
+#include "../src/MiinIni.h"
+#include <map>
+#include <regex>
+#include <sstream>
 #include <chrono>
 #include <fstream>
 #include <iterator>
 #include <set>
 #include "miin/report.hpp"
 #include <algorithm>
+#include <array>
+#include <utility>
 #include <string>
 #include "miin/ring.hpp"
 #include "miin/record.hpp"
@@ -221,6 +231,14 @@ static void test_keep() {
     CHECK(!miin::isKeptName(L"Miin_crash-20261222-213057-01.log", L"Miin_crash", L".log") &&
           !miin::isKeptName(L"Miin_crash-20261222-213057-1.log", L"Miin_crash", L".log") &&
           miin::isKeptName(L"Miin_crash-20261222-213057-99.log", L"Miin_crash", L".log"), "only suffixes Miin writes");
+    put(log, "0123456789");
+    CHECK(!miin::dropIfOver(log, 10) && fs::exists(log), "a log at its limit stays");
+    CHECK(miin::dropIfOver(log, 9) && !fs::exists(log) && !miin::dropIfOver(log, 9), "over it, it starts afresh");
+    fs::path kept;
+    put(log, "x");
+    CHECK(miin::keepPreviousLog(log, 3, &kept) == miin::KeepResult::kKept && get(kept) == "x", "says where the record went");
+    const auto all = miin::keptLogs(log);
+    CHECK(all.size() == 3 && std::find(all.begin(), all.end(), kept) != all.end(), "lists the kept records only");
     fs::remove_all(d);
 }
 
@@ -337,6 +355,296 @@ void test_reachable() {
     ::RemoveVectoredExceptionHandler(h);
 }
 
+// Code made at run time without unwind data, whose caller cannot be found: Windows gives up on it, so must the walk.
+static void test_unreachable() {
+    std::printf("[reachable] a stack that leads nowhere is recognised\n");
+    void* code = ::VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    alignas(16) DWORD64 stack[8]{};
+    CONTEXT c{};
+    ::RtlCaptureContext(&c);
+    CHECK(miin::handlersReachable(c), "ordinary code: somebody is asked");
+    c.Rip = reinterpret_cast<DWORD64>(code);
+    c.Rsp = reinterpret_cast<DWORD64>(stack);
+    for (auto& q : stack) q = c.Rip;   // it "returns" to itself
+    CHECK(!miin::handlersReachable(c), "no progress: nobody is asked");
+    c.Rsp = 0x1000;
+    CHECK(!miin::handlersReachable(c), "stack pointer outside the stack: nobody is asked");
+    c.Rsp = reinterpret_cast<DWORD64>(stack) + 1;
+    CHECK(!miin::handlersReachable(c), "crooked stack pointer: nobody is asked");
+    ::VirtualFree(code, 0, MEM_RELEASE);
+}
+
+static std::string report(const char* a_when, const char* a_where, const char* a_code, const char* a_more = "") {
+    return std::string("=== Miin crash report ===\r\nRaw:         code=C0000005 at=00007FF6B3B995F0\r\nWhen:        ") + a_when +
+           "\r\nWhere:       " + a_where + ", on a background thread\r\n" + a_more +
+           "--- What happened before the crash (oldest first) ---\r\n  -1.000 s  21:47:47.000  Menu opened: A+B Menu\r\n"
+           "--- Code that was running (crash first, then its callers) ---\r\n" + a_code +
+           "--- Whose code that is ---\r\n  My Mod+.dll: from the mod \"My: Mod\", version 1.2.0 [build 65A1B2C3-123000]\r\n"
+           "=== end of Miin crash report ===\r\n";
+}
+
+static void test_history() {
+    std::printf("[history] repeat crashes recognised from the kept reports\n");
+    using namespace miin;
+    CHECK(moduleOffset("  Some Plugin.dll+4C1A  x3") == "Some Plugin.dll+4C1A", "module with a space, repeat count dropped");
+    CHECK(moduleOffset("0000014DE65D00F4").empty() && moduleOffset("  [rsp+0010] x").empty(), "a bare address names no place");
+    CHECK(isWindowsModule("KERNEL32.DLL") && !isWindowsModule("EngineFixes.dll"), "Windows' files, any case");
+
+    CrashHistory h;
+    const auto feed = [&](const std::string& t) { const auto r = parseReports(t); for (const auto& x : r) h.add(x); return r; };
+    auto r = feed(report("2026-01-05 21:47:48", "My Mod+.dll+4C1A", "  My Mod+.dll+4C1A\r\n  ntdll.dll+526A1\r\n"));
+    CHECK(r.size() == 1 && r[0].spot == "My Mod+.dll+4C1A" && r[0].build == "65A1B2C3-123000" && r[0].when == "2026-01-05 21:47:48" &&
+          r[0].code.size() == 2 && !r[0].closing, "one report read back whole");
+    r = feed(report("2026-01-07 10:00:00", "ntdll.dll+1000", "  ntdll.dll+1000\r\n  My Mod+.dll+4C1A\r\n", "Closing:     yes, x\r\n"));
+    CHECK(r[0].spot == "My Mod+.dll+4C1A" && r[0].closing, "a crash inside Windows is known by its first caller outside");
+    r = feed(report("2026-01-06 10:00:00", "000001D4B93E00F4", "  000001D4B93E00F4\r\n  (its callers could not be read)\r\n  My Mod+.dll+9\r\n"));
+    CHECK(r[0].spot.empty(), "guesses from the stack are not a place");
+    const auto first = "(Windows will probably end the game here without asking any crash handler.)\r\n";
+    auto twice = report("2026-01-08 10:00:00", "A.dll+1", "  A.dll+1\r\n", first);
+    CHECK(parseReports(twice).size() == 1, "a predicted end that is the last word counts");
+    twice += report("2026-01-08 11:00:00", "B.dll+2", "  B.dll+2\r\n");
+    CHECK(parseReports(twice).size() == 1 && parseReports(twice)[0].spot == "B.dll+2", "a predicted end the game survived does not");
+    CHECK(parseReports("").empty() && parseReports("Where: x+1\n").empty(), "no report in it");
+
+    char buf[256];
+    const auto seen = [&](const char* spot, const char* build, bool caller = false) {
+        Appender a(buf, sizeof(buf));
+        const bool any = writeSeen(a, h, spot, build, caller);
+        a.finish();
+        return std::string(any ? buf : "");
+    };
+    CHECK(h.reports == 3 && h.count == 1, "three reports, one known place");
+    CHECK(seen("My Mod+.dll+4C1A", "65A1B2C3-123000") == "Seen before: yes, 2 kept reports end in the same place, from 2026-01-05 21:47:48 to "
+          "2026-01-07 10:00:00; 1 while the game was closing", "the sentence");
+    CHECK(seen("My Mod+.dll+4C1A", "77777777-123000").find("no, not in the 3 kept reports") != std::string::npos, "another build is another place");
+    CHECK(seen("My Mod+.dll+4C1B", "", true).ends_with("(compared by My Mod+.dll+4C1B, the first code outside Windows)"), "says what it compared");
+    CrashHistory none;
+    Appender a(buf, sizeof(buf));
+    CHECK(!writeSeen(a, none, "A.dll+1", "", false), "no kept report: no line");
+    for (int i = 0; i < 100; ++i) none.add({ "M" + std::to_string(i) + ".dll+1", "", "2026-01-01 00:00:00", false });
+    CHECK(none.count == CrashHistory::kMax && none.reports == 100, "a full table stays inside its bounds");
+}
+
+static void test_modules() {
+    std::printf("[modules] a DLL's mod, version and build\n");
+    using namespace miin;
+    CHECK(modFolder(L"\\Device\\HarddiskVolume3\\MO2\\mods\\Some Mod\\SKSE\\Plugins\\Some.dll") == L"Some Mod", "the mod's folder");
+    CHECK(modFolder(L"\\Device\\X\\Skyrim\\DATA\\skse\\plugins\\Some.dll").empty(), "installed straight into Data: not known");
+    CHECK(modFolder(L"\\Device\\X\\Windows\\System32\\ntdll.dll").empty() && modFolder(L"").empty(), "no plugin folder: not known");
+    char cut[6];
+    copyUtf8(cut, L"ab\u00e9\u00e9");
+    CHECK(std::string(cut) == "ab\xC3\xA9", "cut between characters");
+    ModuleRange r;
+    copyName(r.name, "kernel32.dll");
+    r.base = reinterpret_cast<std::uint64_t>(::GetModuleHandleW(L"kernel32.dll"));
+    describeModule(r);
+    CHECK(std::string(r.version).starts_with("10.0.") && r.stamp && r.image && !r.mod[0], "version and build from the loaded file");
+    char buf[256];
+    Appender a(buf, sizeof(buf));
+    copyName(r.mod, "Some Mod");
+    copyName(r.version, "1.2.3");
+    r.stamp = 0x65A1B2C3;
+    r.image = 0x123000;
+    appendOwner(a, r, false);
+    a.finish();
+    CHECK(std::string(buf) == "kernel32.dll: from the mod \"Some Mod\", version 1.2.3 [build 65A1B2C3-123000]", "the owner line");
+    ModuleRange bad;
+    bad.base = 0x10000;
+    describeModule(bad);
+    CHECK(!bad.version[0] && !bad.mod[0], "a file that is gone gives nothing");
+}
+
+// A game made of numbers for the freeze log: 150 ms polls, frames when we say so.
+struct FakeGame {
+    std::uint64_t t = 1000000, frame = 0, gap = 0, openTick = 0, closeTick = 0;
+    std::uint32_t opens = 0, closes = 0;
+    bool isLoading = false, hook = true, replaced = false, drawing = true;
+    std::vector<std::string> log;
+    miin::StallWatch w;
+    std::uint64_t cap = 50;
+    int started = 0;
+    FakeGame() { w.armTick = t; }
+    std::uint64_t now() const noexcept { return t; }
+    std::uint32_t loadOpens() const noexcept { return opens; }
+    std::uint32_t loadCloses() const noexcept { return closes; }
+    std::uint64_t loadOpenTick() const noexcept { return openTick; }
+    std::uint64_t loadCloseTick() const noexcept { return closeTick; }
+    bool loading() const noexcept { return isLoading; }
+    bool hooked() const noexcept { return hook; }
+    bool hookReplaced() const noexcept { return replaced; }
+    std::uint64_t takeMaxGap() noexcept { return std::exchange(gap, 0); }
+    std::uint64_t lastFrameTick() const noexcept { return frame; }
+    bool foreground() const noexcept { return true; }
+    void line(const char* s) noexcept { log.push_back(s); }
+    void draw() { if (frame) gap = (std::max)(gap, t - frame); frame = t; }
+    void run(std::uint64_t ms) {
+        for (std::uint64_t i = 0; i < ms; i += 10) {
+            t += 10;
+            if (drawing) draw();
+            if (t % 150 == 0 || t % 150 == 10 * 5) started += w.tick(*this, cap);
+        }
+    }
+    void open() { ++opens; openTick = t; isLoading = true; }
+    void shut() { ++closes; closeTick = t; isLoading = false; }
+    std::size_t count(const char* s) const { return static_cast<std::size_t>(std::count_if(log.begin(), log.end(), [&](auto& l) { return l.find(s) != l.npos; })); }
+};
+
+static void test_stall() {
+    std::printf("[stall] the freeze log, played with a clock of our own\n");
+    {
+        FakeGame g;
+        g.run(10000);
+        CHECK(g.started == 0 && g.count("live: frame hook") == 1, "smooth play: no freeze");
+        g.drawing = false; g.run(1900); g.drawing = true; g.run(1000);
+        CHECK(g.started == 0, "1.9 s without a frame is under StallMs");
+        g.drawing = false; g.run(2500);
+        CHECK(g.started == 1 && g.w.inStall && g.count("stall #1 start: no frame for 20") == 1 && g.count("during_load=0 foreground=1") == 1, "2 s: a freeze starts");
+        g.run(5000);
+        CHECK(g.started == 1, "one freeze, one start");
+        g.drawing = true; g.run(1000);
+        CHECK(!g.w.inStall && g.count("stall #1 recovered: longest_frame_gap_ms=7510") == 1, "its exact length");
+    }
+    {
+        FakeGame g;
+        g.run(3000);
+        g.open(); g.drawing = false; g.run(30000);
+        CHECK(g.started == 0, "a 30 s loading screen is not a freeze");
+        g.shut(); g.run(1500);
+        CHECK(g.started == 0, "after it the clock starts anew");
+        g.run(1000);
+        CHECK(g.started == 1, "a freeze right after it is seen");
+        CHECK(g.count("load #1 start") == 1 && g.count("load #1 end") == 1 && g.count("duration_ms=30000") == 1, "the load, with its length");
+        g.drawing = true; g.run(1000);
+        g.open(); g.drawing = false; g.run(61000);
+        CHECK(g.started == 2 && g.count("(threshold 60000) during_load=1") == 1, "a load over LoadStallMs is a freeze");
+    }
+    {
+        FakeGame g;
+        g.run(3000);
+        g.open(); g.run(601000);
+        CHECK(g.count("loading menu open for over 600 s") == 1, "a close that never came is noticed once");
+        g.drawing = false; g.run(2500);
+        CHECK(g.started == 1 && g.count("(threshold 2000)") == 1, "and StallMs counts again");
+    }
+    {
+        FakeGame g;
+        g.closes = 1;
+        g.run(1000);
+        CHECK(g.count("load #") == 0, "the startup close without an open is ignored");
+    }
+    {
+        FakeGame g;
+        g.cap = 2;
+        for (int i = 0; i < 25; ++i) { g.run(1000); g.drawing = false; g.run(2500); g.drawing = true; }
+        g.run(1000);
+        CHECK(g.started == 25 && g.count(" start: ") == 2 && g.count("recovered") == 2 && g.count("cap reached") == 1 && g.count("cap so far") == 2,
+              "over StallLogMax freezes are only counted");
+    }
+    {
+        FakeGame g;
+        g.run(1000);
+        g.replaced = true; g.drawing = false; g.run(60000);
+        CHECK(g.started == 0 && g.count("freezes can no longer be seen") == 1, "a replaced hook that passes nothing on: says so, claims no freeze");
+        FakeGame p;
+        p.run(1000);
+        p.replaced = true; p.run(1000); p.drawing = false; p.run(2500);
+        CHECK(p.started == 1, "a replaced hook that passes frames on still sees one");
+    }
+    {
+        FakeGame g;
+        g.hook = false; g.drawing = false; g.run(120000);
+        CHECK(g.started == 0 && g.count("INERT") == 1, "no frame hook: says so once");
+        FakeGame n;
+        n.drawing = false; n.run(120000);
+        CHECK(n.started == 0 && n.count("no frame seen for a minute") == 1, "no frame ever: says so once, claims no freeze");
+    }
+}
+
+static void test_versions() {
+    std::printf("[versions] the frame hook only where its numbers were checked\n");
+    using miin::frameHookKnown;
+    CHECK(frameHookKnown(1, 5, 97, 0) && frameHookKnown(1, 6, 1170, 0), "1.5.97 and 1.6.1170");
+    for (auto [mi, pa, bu] : { std::array{ 4u, 15u, 0u }, { 5u, 80u, 0u }, { 6u, 97u, 0u }, { 5u, 1170u, 0u }, { 6u, 317u, 0u }, { 6u, 353u, 0u },
+                               { 6u, 640u, 0u }, { 6u, 659u, 0u }, { 6u, 1130u, 0u }, { 6u, 1179u, 0u }, { 7u, 97u, 0u }, { 6u, 1170u, 1u } }) {
+        CHECK(!frameHookKnown(1, mi, pa, bu), "any other version is left alone");
+    }
+}
+
+// Miin.ini, README.md and the code tell the same story. Run from the project folder.
+static void test_contract() {
+    std::printf("[contract] Miin.ini, README.md and the code agree\n");
+    const auto text = [](const std::string& p) { return get(p); };
+    const std::string ini = text("Miin.ini"), cmake = text("CMakeLists.txt"), readme = text("README.md");
+    CHECK(!ini.empty() && !cmake.empty(), "Miin.ini and CMakeLists.txt found (run this from the project folder)");
+    std::string code;
+    const std::regex src(R"(src/\w+\.cpp)");
+    for (std::sregex_iterator i(cmake.begin(), cmake.end(), src), e; i != e; ++i) code += text(i->str());
+
+    // every setting read by the code: key -> default (as the code has it)
+    std::map<std::string, std::set<std::string>> read;
+    const std::regex call(R"re(ini::(flag|number|truthy|falsy)\([^"]*"([a-z]+)"(?:,\s*([^)]+))?\))re");
+    for (std::sregex_iterator i(code.begin(), code.end(), call), e; i != e; ++i) {
+        const std::string how = (*i)[1];
+        std::string d = (*i)[3];
+        if (how == "truthy") d = "0";
+        if (how == "falsy") d = "1";
+        if (how == "flag") d = d == "true" ? "1" : "0";
+        if (how == "number") d = std::regex_match(d, std::regex("0x[0-9A-Fa-f]+|\\d+")) ? std::to_string(std::stoull(d, nullptr, 0)) : "";
+        auto& have = read[(*i)[2]];
+        if (!d.empty()) have.insert(d);
+    }
+    std::set<std::string> liveCode, liveIni, written;
+    const auto from = code.find("kLiveKeys = {"), to = code.find("#ifdef", from);
+    const std::string keys = from == code.npos ? "" : code.substr(from, to - from);
+    const std::regex word(R"re("([a-z]+)")re");
+    for (std::sregex_iterator i(keys.begin(), keys.end(), word), e; i != e; ++i) liveCode.insert((*i)[1]);
+
+    std::istringstream lines(ini);
+    std::string line, note;
+    bool noteUsed = false;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) { note.clear(); continue; }
+        if (line[0] == ';') { if (noteUsed) note.clear(); noteUsed = false; note += line + ' '; continue; }
+        noteUsed = true;
+        std::istringstream one(line);
+        const auto kv = miin::ini::parseFlat(one);
+        CHECK(kv.size() == 1, "Miin.ini: one setting a line");
+        const auto& [k, v] = *kv.begin();
+        written.insert(k);
+        if (note.find("(live") != note.npos || note.find("Both live") != note.npos) liveIni.insert(k);
+        const auto r = read.find(k);
+        const auto num = std::to_string(std::stoull(v, nullptr, v.starts_with("0x") ? 16 : 10));
+        if (r == read.end()) { CHECK(false, ("Miin.ini has a setting the code never reads: " + k).c_str()); continue; }
+        CHECK(!r->second.empty(), ("no plain default in the code for " + k).c_str());
+        for (const auto& d : r->second) CHECK(d == num, ("Miin.ini shows " + v + " for " + k + ", the code uses " + d).c_str());
+    }
+    for (const auto& [k, d] : read) CHECK(written.contains(k), ("the code reads a setting Miin.ini does not show: " + k).c_str());
+    CHECK(liveCode == liveIni && !liveCode.empty(), "Miin.ini marks exactly the settings that apply live");
+    CHECK(read.size() >= 20, "the settings were found in the code at all");
+    CHECK(ini.find("keeps the newest " + std::to_string(miin::kKeepReports)) != ini.npos &&
+          ini.find("over " + std::to_string(miin::kGrowingLogMax >> 20) + " MB") != ini.npos &&
+          ini.find("up to " + std::to_string(miin::kMaxDumpThreads) + " threads") != ini.npos, "Miin.ini's limits are the code's");
+    const std::regex clamp(R"(stallms", 2000\), (\d+),)");
+    std::smatch m;
+    CHECK(std::regex_search(code, m, clamp) && ini.find("(" + m[1].str() + " or more)") != ini.npos, "StallMs' lower limit");
+
+    if (readme.find("## What you get") == readme.npos) return;   // another README than the published one
+    CHECK(readme.find("newest " + std::to_string(miin::kKeepReports)) != readme.npos &&
+          readme.find("over " + std::to_string(miin::kGrowingLogMax >> 20) + " MB") != readme.npos &&
+          readme.find("(" + std::to_string(miin::kMaxDumpThreads) + " at most)") != readme.npos &&
+          miin::kMaxPredictions == 3 && readme.find("at most three") != readme.npos, "README's limits are the code's");
+    const std::regex file(R"(Miin_\w+\.\w+)"), setting(R"(`([A-Z]\w+)=\d`)");
+    for (std::sregex_iterator i(readme.begin(), readme.end(), file), e; i != e; ++i) {
+        CHECK(code.find(i->str()) != code.npos, ("README names a file the code does not write: " + i->str()).c_str());
+    }
+    for (std::sregex_iterator i(readme.begin(), readme.end(), setting), e; i != e; ++i) {
+        std::string k = (*i)[1];
+        std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        CHECK(written.contains(k), ("README names a setting that does not exist: " + k).c_str());
+    }
+}
+
 int main() {
     std::printf("=== Miin Core offline tests ===\n");
     test_single();
@@ -345,6 +653,12 @@ int main() {
     test_keep();
     test_report();
     test_reachable();
+    test_unreachable();
+    test_history();
+    test_modules();
+    test_stall();
+    test_versions();
+    test_contract();
     if (g_fail == 0) std::printf("=== ALL PASS ===\n");
     else             std::printf("=== %d CHECK(S) FAILED ===\n", g_fail);
     return g_fail == 0 ? 0 : 1;

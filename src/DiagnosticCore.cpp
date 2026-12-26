@@ -5,10 +5,26 @@
 #include <TlHelp32.h>
 #include "miin/format.hpp"
 #include "miin/keep_log.hpp"
+#include "miin/limits.hpp"
+#include "miin/module_info.hpp"
 
+#include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 
 namespace miin {
+
+namespace {
+    // A report is 5 to 20 KB; the cap only keeps a strange file from slowing the launch.
+    std::string readHead(const std::filesystem::path& a_path) {
+        std::ifstream f(a_path, std::ios::binary);
+        std::string s(256 * 1024, '\0');
+        f.read(s.data(), static_cast<std::streamsize>(s.size()));
+        s.resize(static_cast<std::size_t>(f.gcount()));
+        return s;
+    }
+}
 
 DiagnosticCore& DiagnosticCore::Get() noexcept {
     static DiagnosticCore s_core;  // constructed on first use
@@ -50,10 +66,21 @@ void DiagnosticCore::preOpenLog() noexcept {
         return;
     }
     auto path = *dir / "Miin_crash.log";
-    // A record of the previous launch is moved aside first (newest 20 kept). If it cannot be moved, append to it.
+    // A record of the previous launch is moved aside first (the newest are kept). If it cannot be moved, append to it.
     auto kept = KeepResult::kFailed;
     try {
-        kept = keepPreviousLog(path, 20);
+        kept = keepPreviousLog(path, kKeepReports, &keptReport);
+        for (const auto& old : keptLogs(path)) {
+            for (const auto& r : parseReports(readHead(old))) {
+                history.add(r);
+                if (old == keptReport && !r.spot.empty()) {
+                    logger::warn("Miin: the previous launch crashed at {}{}", r.spot, r.closing ? ", while closing" : "");
+                }
+            }
+        }
+        if (history.reports) {
+            logger::info("Miin: {} kept crash reports, {} different places", history.reports, history.count);
+        }
     } catch (...) {
     }
     if (kept == KeepResult::kKept) {
@@ -75,6 +102,8 @@ void DiagnosticCore::buildModules() noexcept {
     if (s_next > 1) {
         return;
     }
+    const auto t0 = std::chrono::steady_clock::now();
+    const ModuleTable* before = s_next ? &s_tables[0] : nullptr;
     ModuleTable& t = s_tables[s_next++];
     HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, ::GetCurrentProcessId());
     if (snap == INVALID_HANDLE_VALUE) {
@@ -89,8 +118,19 @@ void DiagnosticCore::buildModules() noexcept {
         for (std::size_t k = 0; k + 1 < sizeof(r.name) && me.szModule[k]; ++k) {
             r.name[k] = me.szModule[k] < 128 ? static_cast<char>(me.szModule[k]) : '?';
         }
+        const auto* known = before ? before->find(r.base) : nullptr;
+        if (known && known->base == r.base && known->size == r.size && !std::strcmp(known->name, r.name)) {
+            r = *known;
+        } else {
+            try {
+                describeModule(r);
+            } catch (...) {
+            }
+        }
     }
     ::CloseHandle(snap);
+    logger::info("Miin: {} loaded files looked up in {} ms", t.count, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                          std::chrono::steady_clock::now() - t0).count());
     if (t.count) {
         m_modules2.store(&t, std::memory_order_release);
     }
@@ -247,7 +287,7 @@ void DiagnosticCore::recordFatal(EXCEPTION_POINTERS* a_xp, bool a_predicted) noe
     // faulting together would interleave writeLine()s and race the modules' static scratch
     // buffers. First fatal thread does the dump; every later one skips straight to the chain.
     // seq_cst (not acq_rel): pairs with onConfigReload's store-then-load so the two cannot both miss each other.
-    if (a_predicted && m_predictions.fetch_add(1, std::memory_order_relaxed) >= 3) {
+    if (a_predicted && m_predictions.fetch_add(1, std::memory_order_relaxed) >= kMaxPredictions) {
         return;   // the game keeps surviving these: stop filling the file
     }
     const bool firstFatal = !m_fatalTaken.exchange(true, std::memory_order_seq_cst);

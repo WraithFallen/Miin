@@ -2,7 +2,7 @@
 
 Miin as a whole is licensed under the GNU General Public License v3.0 or later (see [LICENSE](LICENSE)). This repository
 contains no third-party source and no binaries. The projects below are fetched when you build, or were a source of facts
-and ideas. If you hand out a built `Miin.dll`, include the licence texts of the libraries it is linked with.
+and ideas. The download under Releases carries the licence texts of the linked libraries in its `Docs` folder. If you hand out a built `Miin.dll`, include the licence texts of the libraries it is linked with.
 
 ## Linked into the plugin
 

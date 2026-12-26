@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
     Miin
-    VERSION 0.1.13
+    VERSION 0.1.14
     LANGUAGES CXX
 )
 
@@ -23,6 +23,7 @@ add_library(${PROJECT_NAME} SHARED
     src/Module5_HangDump.cpp
     src/Module6_FrameProfiler.cpp
     src/Module7_PapyrusAlerts.cpp
+    src/SymbolPass.cpp
 )
 
 target_include_directories(${PROJECT_NAME}
@@ -69,6 +70,7 @@ target_link_options(${PROJECT_NAME} PRIVATE
     $<$<CONFIG:Release>:/DEBUG:FULL>
     $<$<CONFIG:Release>:/OPT:REF>
     $<$<CONFIG:Release>:/OPT:ICF>
+    /PDBALTPATH:%_PDB%   # the DLL names its .pdb without the folder it was built in
 )
 
 # Your own modules (see src/main.cpp)

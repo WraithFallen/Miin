@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cwchar>
 #include <filesystem>
 #include <string>
@@ -38,7 +39,8 @@ inline bool isKeptName(const std::wstring& a_name, const std::wstring& a_stem, c
 
 // Moves a non-empty a_path aside under its own last-write time and keeps the newest a_keep of those.
 // kFailed = the old record is still at a_path: the caller must append to it, not truncate it.
-inline KeepResult keepPreviousLog(const std::filesystem::path& a_path, std::size_t a_keep) {
+// a_kept receives the record's new path.
+inline KeepResult keepPreviousLog(const std::filesystem::path& a_path, std::size_t a_keep, std::filesystem::path* a_kept = nullptr) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!::GetFileAttributesExW(a_path.c_str(), GetFileExInfoStandard, &data)) {
         const auto e = ::GetLastError();
@@ -60,6 +62,9 @@ inline KeepResult keepPreviousLog(const std::filesystem::path& a_path, std::size
     for (int i = 1; i < 100 && !moved; ++i) {
         const auto to = dir / (stem + stamp + (i > 1 ? L"-" + std::to_wstring(i) : L"") + ext);
         moved = ::MoveFileExW(a_path.c_str(), to.c_str(), 0) != 0;   // no replace flag: never overwrites a record
+        if (moved && a_kept) {
+            *a_kept = to;
+        }
         if (!moved && ::GetLastError() != ERROR_ALREADY_EXISTS && ::GetLastError() != ERROR_FILE_EXISTS) {
             break;
         }
@@ -86,6 +91,28 @@ inline KeepResult keepPreviousLog(const std::filesystem::path& a_path, std::size
         }
     }
     return KeepResult::kKept;
+}
+
+// The kept records, any order.
+inline std::vector<std::filesystem::path> keptLogs(const std::filesystem::path& a_path) {
+    std::vector<std::filesystem::path> out;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(a_path.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+        if (isKeptName(it->path().filename().wstring(), a_path.stem().wstring(), a_path.extension().wstring())) {
+            out.push_back(it->path());
+        }
+    }
+    return out;
+}
+
+// A log that is kept across sessions starts afresh once it is over a_max bytes.
+inline bool dropIfOver(const std::filesystem::path& a_path, std::uint64_t a_max) noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    if (!::GetFileAttributesExW(a_path.c_str(), GetFileExInfoStandard, &d) ||
+        (static_cast<std::uint64_t>(d.nFileSizeHigh) << 32 | d.nFileSizeLow) <= a_max) {
+        return false;
+    }
+    return ::DeleteFileW(a_path.c_str()) != 0;
 }
 
 }  // namespace miin

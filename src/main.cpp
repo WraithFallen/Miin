@@ -6,6 +6,7 @@
 #include "Module5_HangDump.h"
 #include "Module6_FrameProfiler.h"
 #include "Module7_PapyrusAlerts.h"
+#include "SymbolPass.h"
 // Your own modules: put registerLocalModules(DiagnosticCore&) in src/LocalModules.h and their sources in local.cmake.
 #if __has_include("LocalModules.h")
 #include "LocalModules.h"
@@ -160,6 +161,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse) {
                 c.buildModules();           // DLLs that loaded late
                 c.onDataLoaded();           // modules install engine event sinks
                 c.verifyChain();            // the game replaces the filter during startup: take it back
+                miin::nameKeptReport();     // function names for the previous launch's crash report
                 // live Miin.ini reload, on unless ConfigReload=0.
                 if (!miin::ini::falsy(g_loadedIni, "configreload")) {
                     try {   // a thread-creation failure must not throw across the SKSE callback

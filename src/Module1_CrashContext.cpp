@@ -80,6 +80,17 @@ namespace {
         return n;
     }
 
+    bool gameClosing() noexcept {
+        __try {
+            const auto* p = DiagnosticCore::Get().closing.load(std::memory_order_acquire);
+            return p && *reinterpret_cast<const volatile std::uint8_t*>(p) == 1;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool isGame(const ModuleRange& m) noexcept { return m.base == DiagnosticCore::Get().exeBase(); }
+
     void crashLine(const char* a_s) noexcept { DiagnosticCore::Get().writeLine(a_s); }
 }
 
@@ -105,6 +116,9 @@ void Module1_CrashContext::onDataLoaded() noexcept {
         logger::info("Miin M1: player cell sink registered");
     }
     fillPluginNames();
+    if (const auto* game = RE::Main::GetSingleton()) {
+        DiagnosticCore::Get().closing.store(&game->quitGame, std::memory_order_release);
+    }
 }
 
 RE::BSEventNotifyControl Module1_CrashContext::ProcessEvent(
@@ -212,7 +226,7 @@ void Module1_CrashContext::onCrash(EXCEPTION_POINTERS* a_xp) noexcept {
     static Breadcrumb s_loads[4];
     static Place s_places[4];
     static std::uint64_t frames[64];
-    static char sl[256];
+    static char sl[384];
     auto& core = DiagnosticCore::Get();
     const ReportCtx ctx = core.reportCtx(&crashLine);
     const auto* rec = a_xp ? a_xp->ExceptionRecord : nullptr;
@@ -252,6 +266,60 @@ void Module1_CrashContext::onCrash(EXCEPTION_POINTERS* a_xp) noexcept {
         w.finish();
         core.writeLine(sl);
     }
+    // The mod, and whether this crash is an old acquaintance. A crash inside Windows is compared by its first caller
+    // outside it, so only then is the stack walked this early.
+    std::size_t got = 0;
+    bool walked = false;
+    const auto walk = [&] {
+        if (!walked) {
+            walked = true;
+            got = a_xp && a_xp->ContextRecord ? unwindFrom(*a_xp->ContextRecord, frames, 64) : 0;
+        }
+    };
+    if (ctx.modules && at) {
+        const auto* m = ctx.modules->find(at);
+        const auto* own = m;
+        std::uint64_t spot = at;
+        if (!m || isWindowsModule(m->name)) {
+            own = nullptr;
+            walk();
+            for (std::size_t i = 0; i < got && !own; ++i) {
+                const auto* f = ctx.modules->find(frames[i]);
+                if (f && !isWindowsModule(f->name)) {
+                    own = f;
+                    spot = frames[i];
+                }
+            }
+        }
+        if (m && m == own && !isGame(*m) && (m->mod[0] || m->version[0])) {
+            Appender a(sl, sizeof(sl));
+            a.str("Mod:         ");
+            a.str(m->mod[0] ? m->mod : m->name);
+            if (m->version[0]) {
+                a.str(", version ");
+                a.str(m->version);
+            }
+            a.finish();
+            core.writeLine(sl);
+        }
+        if (own) {
+            char place[96], build[24];
+            Appender p(place, sizeof(place));
+            appendAddr(p, ctx, spot);
+            p.finish();
+            Appender b(build, sizeof(build));
+            appendBuild(b, *own);
+            b.finish();
+            Appender a(sl, sizeof(sl));
+            if (writeSeen(a, core.history, place, build, own != m)) {
+                a.finish();
+                core.writeLine(sl);
+            }
+        }
+    }
+    if (gameClosing()) {
+        core.writeLine("Closing:     yes, the game was already shutting down");
+    }
     const std::size_t n = core.timeline(s_crumbs, s_x, s_y);
     const std::size_t pn = core.places.snapshot(s_places, 4);
     const std::size_t ln = core.loads.snapshot(s_loads, 4);
@@ -261,7 +329,7 @@ void Module1_CrashContext::onCrash(EXCEPTION_POINTERS* a_xp) noexcept {
     writeTimeline(ctx, s_crumbs, n, 40);
 
     core.writeLine("--- Code that was running (crash first, then its callers) ---");
-    const std::size_t got = a_xp && a_xp->ContextRecord ? unwindFrom(*a_xp->ContextRecord, frames, 64) : 0;
+    walk();
     const auto exeBase = core.exeBase();  // cached; no loader lock on the fault path
     for (std::size_t i = 0; i < got;) {
         std::size_t j = i + 1;
@@ -277,6 +345,24 @@ void Module1_CrashContext::onCrash(EXCEPTION_POINTERS* a_xp) noexcept {
         i = j;
         a.finish();
         core.writeLine(sl);
+    }
+    if (ctx.modules && got) {   // the owner of each file above, once; Windows' own files are left out
+        bool head = false;
+        for (std::size_t i = 0; i < got; ++i) {
+            const auto* m = ctx.modules->find(frames[i]);
+            bool seen = !m || isWindowsModule(m->name);
+            for (std::size_t j = 0; j < i && !seen; ++j) seen = ctx.modules->find(frames[j]) == m;
+            if (seen) continue;
+            if (!head) {
+                head = true;
+                core.writeLine(kOwnerHead.data());
+            }
+            Appender a(sl, sizeof(sl));
+            a.str("  ");
+            appendOwner(a, *m, isGame(*m));
+            a.finish();
+            core.writeLine(sl);
+        }
     }
     // RSP manual-scan fallback : when the unwinder
     // returns nothing (broken unwind info at the fault), scan stack qwords for values that
