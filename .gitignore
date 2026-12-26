@@ -1,0 +1,12 @@
+build/
+dist/
+obj/
+extern/
+vcpkg_installed/
+.vs/
+test_core.exe
+test_core.obj
+*.user
+# your own modules (see README)
+src/LocalModules.h
+local.cmake
